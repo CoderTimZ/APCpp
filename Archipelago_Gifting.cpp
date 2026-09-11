@@ -11,8 +11,6 @@
 #include <vector>
 #include <mutex>
 
-extern Json::FastWriter writer;
-extern Json::Reader reader;
 extern std::mt19937_64 rando;
 extern int ap_player_team;
 extern std::set<int> teams_set;
@@ -46,7 +44,7 @@ AP_RequestStatus AP_SetGiftBoxProperties(AP_GiftBoxProperties props) {
     // Create Local Box if needed
     AP_SetServerDataRequest req_local_box;
     req_local_box.key = AP_PLAYER_GIFTBOX_KEY;
-    std::string LocalGiftBoxDef_s = writer.write(Json::objectValue);
+    std::string LocalGiftBoxDef_s = Json::FastWriter().write(Json::objectValue);
     req_local_box.default_value = &LocalGiftBoxDef_s;
     std::string zero = "0";
     req_local_box.operations = {{"default", &zero}};
@@ -67,7 +65,7 @@ AP_RequestStatus AP_SetGiftBoxProperties(AP_GiftBoxProperties props) {
     // Update entry in MotherBox
     AP_SetServerDataRequest req_global_box;
     req_global_box.key = "GiftBoxes;" + std::to_string(ap_player_team);
-    std::string GlobalGiftBox_s = writer.write(GlobalGiftBox);
+    std::string GlobalGiftBox_s = Json::FastWriter().write(GlobalGiftBox);
     std::string DefBoxGlobal_s = "{}";
     req_global_box.operations = {{"update", &GlobalGiftBox_s}};
     req_global_box.default_value = &DefBoxGlobal_s;
@@ -228,7 +226,7 @@ bool hasOpenGiftBox(int team, std::string player){
 void handleGiftAPISetReply(const AP_SetReply& reply) {
     if (reply.key == AP_PLAYER_GIFTBOX_KEY) {
         Json::Value local_giftbox;
-        reader.parse(*(std::string*)reply.value, local_giftbox);
+        Json::Reader().parse(*(std::string*)reply.value, local_giftbox);
         std::map<std::string,AP_Gift> gifts;
         std::set<std::string> invalid_gifts;
         for (std::string gift_id : local_giftbox.getMemberNames()) {
@@ -313,7 +311,7 @@ void handleGiftAPISetReply(const AP_SetReply& reply) {
     } else if (reply.key.rfind("GiftBoxes;", 0) == 0) {
         int team = std::stoi(reply.key.substr(10)); //10 = length of "GiftBoxes;"
         Json::Value json_data;
-        reader.parse(*(std::string*)reply.value, json_data);
+        Json::Reader().parse(*(std::string*)reply.value, json_data);
 
         std::scoped_lock lock(map_players_to_giftbox_mutex);
         map_players_to_giftbox.clear();
@@ -384,14 +382,14 @@ AP_RequestStatus sendGiftInternal(const AP_Gift& gift) {
     giftVal["is_refund"] = gift.IsRefund;
     Json::Value player_box_update;
     player_box_update[giftVal["id"].asString()] = giftVal;
-    std::string gift_s = writer.write(player_box_update);
+    std::string gift_s = Json::FastWriter().write(player_box_update);
 
     AP_SetServerDataRequest req;
     req.key = giftbox_key;
     req.type = AP_DataType::Raw;
     req.want_reply = true;
     Json::Value defVal = Json::objectValue;
-    std::string defVal_s = writer.write(defVal);
+    std::string defVal_s = Json::FastWriter().write(defVal);
     req.default_value = &defVal_s;
 
     req.operations = {

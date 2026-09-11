@@ -99,6 +99,8 @@ enum struct AP_MessageType {
 struct AP_Message {
     AP_MessageType type = AP_MessageType::Plaintext;
     std::string text;
+    int itemFlags = 0; // NetworkItem flags for item notifications and hints.
+    std::vector<std::pair<size_t, size_t>> playerNameSpans; // Byte offset and length in text.
 };
 
 struct AP_ItemSendMessage : AP_Message {

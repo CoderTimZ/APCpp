@@ -9,7 +9,6 @@
 extern Json::Value sp_save_root;
 extern std::string sp_save_path;
 
-extern Json::FastWriter writer;
 
 extern const int AP_OFFLINE_SLOT;
 
@@ -68,7 +67,7 @@ void resolveDataStorageOp(Json::Value dataOp) {
             fake_msg[0]["value"] = store[key];
             fake_msg[0]["original_value"] = original_value;
             fake_msg[0]["slot"] = AP_OFFLINE_SLOT;
-            parse_response(writer.write(fake_msg), req);
+            parse_response(Json::FastWriter().write(fake_msg), req);
         }
     } else if (dataOp["cmd"] == "Get") {
         Json::Value fake_msg;
@@ -79,6 +78,6 @@ void resolveDataStorageOp(Json::Value dataOp) {
             std::string key = key_v.asString();
             fake_msg[0]["keys"][key] = sp_save_root.get(key, Json::nullValue);
         }
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
     }
 }

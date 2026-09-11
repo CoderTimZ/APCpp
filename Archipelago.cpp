@@ -107,8 +107,8 @@ Json::Value datapkg_cache;
 std::set<std::string> datapkg_outdated_games;
 
 ix::WebSocket webSocket;
-Json::Reader reader;
-Json::FastWriter writer;
+// JSON readers and writers own mutable state. Use a fresh instance per call
+// so WebSocket callbacks and game-thread API calls cannot corrupt each other.
 
 Json::Value sp_ap_root;
 
@@ -193,11 +193,11 @@ void AP_Init(const char* ip, const char* game, const char* player_name, const ch
 void AP_Init(const char* filename) {
     multiworld = false;
     std::ifstream mwfile(filename);
-    reader.parse(mwfile,sp_ap_root);
+    Json::Reader().parse(mwfile,sp_ap_root);
     mwfile.close();
     sp_save_path = std::string(filename) + ".save";
     std::ifstream savefile(sp_save_path);
-    reader.parse(savefile, sp_save_root);
+    Json::Reader().parse(savefile, sp_save_root);
     savefile.close();
     WriteFileJSON(sp_save_root, sp_save_path);
     ap_player_name = AP_OFFLINE_NAME;
@@ -229,11 +229,11 @@ void AP_Start() {
         fake_msg[0]["checked_locations"] = sp_save_root["checked_locations"];
         fake_msg[0]["slot_data"] = sp_ap_root["slot_data"];
         std::string req;
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
         fake_msg.clear();
         fake_msg[0]["cmd"] = "DataPackage";
         fake_msg[0]["data"] = sp_ap_root["data_package"]["data"];
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
         fake_msg.clear();
         fake_msg[0]["cmd"] = "ReceivedItems";
         fake_msg[0]["index"] = 0;
@@ -245,7 +245,7 @@ void AP_Start() {
             item["player"] = ap_player_id;
             fake_msg[0]["items"].append(item);
         }
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
     }
 }
 
@@ -322,7 +322,7 @@ void AP_SendItem(std::set<int64_t> const& locations) {
         for (int64_t loc : locations) {
             req_t[0]["locations"].append(loc);
         };
-        APSend(writer.write(req_t));
+        APSend(Json::FastWriter().write(req_t));
     } else {
         std::set<int64_t> new_locations;
         for (int64_t idx : locations) {
@@ -350,7 +350,7 @@ void AP_SendItem(std::set<int64_t> const& locations) {
             fake_msg[0]["items"].append(item);
         }
         std::string req;
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
 
         fake_msg.clear();
         fake_msg[0]["cmd"] = "RoomUpdate";
@@ -360,7 +360,7 @@ void AP_SendItem(std::set<int64_t> const& locations) {
             sp_save_root["checked_locations"].append(idx);
         }
         WriteFileJSON(sp_save_root, sp_save_path);
-        parse_response(writer.write(fake_msg), req);
+        parse_response(Json::FastWriter().write(fake_msg), req);
     }
 }
 
@@ -373,7 +373,7 @@ void AP_SendLocationScouts(std::set<int64_t> const& locations, int create_as_hin
             req_t[0]["locations"].append(loc);
         }
         req_t[0]["create_as_hint"] = create_as_hint;
-        APSend(writer.write(req_t));
+        APSend(Json::FastWriter().write(req_t));
     } else {
         Json::Value fake_msg;
         fake_msg[0]["cmd"] = "LocationInfo";
@@ -394,7 +394,7 @@ void AP_StoryComplete() {
     Json::Value req_t;
     req_t[0]["cmd"] = "StatusUpdate";
     req_t[0]["status"] = 30; //CLIENT_GOAL
-    APSend(writer.write(req_t));
+    APSend(Json::FastWriter().write(req_t));
 }
 
 void AP_DeathLinkSend() {
@@ -409,7 +409,7 @@ void AP_DeathLinkSend() {
     Json::Value v;
     v["time"] = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(timestamp.time_since_epoch()).count();
     v["source"] = ap_player_name; // Name and Shame >:D
-    b.data = writer.write(v);
+    b.data = Json::FastWriter().write(v);
     b.games = nullptr;
     b.slots = nullptr;
     std::vector<std::string> tags = {std::string("DeathLink")};
@@ -490,7 +490,7 @@ void AP_Say(std::string text) {
     Json::Value req_t;
     req_t[0]["cmd"] = "Say";
     req_t[0]["text"] = text;
-    APSend(writer.write(req_t));
+    APSend(Json::FastWriter().write(req_t));
 }
 
 int AP_GetRoomInfo(AP_RoomInfo* client_roominfo) {
@@ -551,12 +551,12 @@ void AP_BulkSetServerData(AP_SetServerDataRequest* request) {
             for (int i = 0; i < request->operations.size(); i++) {
                 req_t["operations"][i]["operation"] = request->operations[i].operation;
                 Json::Value data;
-                reader.parse((*(std::string*)request->operations[i].value), data);
+                Json::Reader().parse((*(std::string*)request->operations[i].value), data);
                 req_t["operations"][i]["value"] = data;
             }
             if (request->default_value != nullptr) {
                 Json::Value default_val_json;
-                reader.parse(*((std::string*)request->default_value), default_val_json);
+                Json::Reader().parse(*((std::string*)request->default_value), default_val_json);
                 req_t["default"] = default_val_json;
             }
             break;
@@ -579,7 +579,7 @@ void AP_CommitServerData() {
             resolveDataStorageOp(request.first);
         queue_server_data.pop();
     }
-    if (multiworld) APSend(writer.write(req));
+    if (multiworld) APSend(Json::FastWriter().write(req));
 }
 
 void AP_SetServerData(AP_SetServerDataRequest* request) {
@@ -683,9 +683,9 @@ void AP_SendBounce(AP_Bounce bounce) {
     #undef ADD_TARGETS
 
     Json::Value data;
-    reader.parse(bounce.data, data);
+    Json::Reader().parse(bounce.data, data);
     req_t[0]["data"] = data;
-    APSend(writer.write(req_t));
+    APSend(Json::FastWriter().write(req_t));
 }
 
 void AP_RegisterBouncedCallback(std::function<void(AP_Bounce)> f_bounced) {
@@ -697,13 +697,13 @@ void AP_RegisterBouncedCallback(std::function<void(AP_Bounce)> f_bounced) {
 void AP_Init_Generic() {
     ap_player_name_hash = std::hash<std::string>{}(ap_player_name);
     std::ifstream datapkg_cache_file(datapkg_cache_path);
-    reader.parse(datapkg_cache_file,datapkg_cache);;
+    Json::Reader().parse(datapkg_cache_file,datapkg_cache);;
     datapkg_cache_file.close();
 }
 
 bool parse_response(std::string msg, std::string &request) {
     Json::Value root;
-    reader.parse(msg, root);
+    Json::Reader().parse(msg, root);
     for (unsigned int i = 0; i < root.size(); i++) {
         std::string cmd = root[i]["cmd"].asString();
         if (cmd == "RoomInfo") {
@@ -745,7 +745,7 @@ bool parse_response(std::string msg, std::string &request) {
                 req_t[0]["version"]["build"] = client_version.build;
                 req_t[0]["version"]["class"] = "Version";
                 req_t[0]["items_handling"] = 7; // Full Remote
-                request = writer.write(req_t);
+                request = Json::FastWriter().write(req_t);
                 return true;
             }
         } else if (cmd == "Connected") {
@@ -792,7 +792,7 @@ bool parse_response(std::string msg, std::string &request) {
                 if (map_slotdata_callback_int.count(key)) {
                     map_slotdata_callback_int.at(key)(root[i]["slot_data"][key].asInt());
                 } else if (map_slotdata_callback_raw.count(key)) {
-                    map_slotdata_callback_raw.at(key)(writer.write(root[i]["slot_data"][key]));
+                    map_slotdata_callback_raw.at(key)(Json::FastWriter().write(root[i]["slot_data"][key]));
                 } else if (map_slotdata_callback_mapintint.count(key)) {
                     std::map<int,int> out;
                     for (auto itr : root[i]["slot_data"][key].getMemberNames()) {
@@ -838,7 +838,7 @@ bool parse_response(std::string msg, std::string &request) {
                 ssl_success = auth && isSSL;
                 refused = false;
             }
-            request = writer.write(req_t);
+            request = Json::FastWriter().write(req_t);
             return true;
         } else if (cmd == "DataPackage") {
             parseDataPkg(root[i]["data"]);
@@ -850,7 +850,7 @@ bool parse_response(std::string msg, std::string &request) {
             } else {
                 req_t[0]["cmd"] = "Sync";
             }
-            request = writer.write(req_t);
+            request = Json::FastWriter().write(req_t);
             return true;
         } else if (cmd == "Retrieved") {
             for (auto itr : root[i]["keys"].getMemberNames()) {
@@ -864,7 +864,7 @@ bool parse_response(std::string msg, std::string &request) {
                         *((double*)target->value) = root[i]["keys"][itr].asDouble();
                         break;
                     case AP_DataType::Raw:
-                        *((std::string*)target->value) = writer.write(root[i]["keys"][itr]);
+                        *((std::string*)target->value) = Json::FastWriter().write(root[i]["keys"][itr]);
                         break;
                 }
                 target->status = AP_RequestStatus::Done;
@@ -876,8 +876,8 @@ bool parse_response(std::string msg, std::string &request) {
                 std::string raw_val;
                 std::string raw_orig_val;
                 AP_SetReply setreply;
-                raw_val =  writer.write(root[i]["value"]);
-                raw_orig_val = writer.write(root[i]["original_value"]);
+                raw_val =  Json::FastWriter().write(root[i]["value"]);
+                raw_orig_val = Json::FastWriter().write(root[i]["original_value"]);
                 setreply.key = root[i]["key"].asString();
                 setreply.value = &raw_val;
                 setreply.original_value = &raw_orig_val;
@@ -906,8 +906,8 @@ bool parse_response(std::string msg, std::string &request) {
                         setreply.original_value = &dbl_orig_val;
                         break;
                     default:
-                        raw_val =  writer.write(root[i]["value"]);
-                        raw_orig_val = writer.write(root[i]["original_value"]);
+                        raw_val =  Json::FastWriter().write(root[i]["value"]);
+                        raw_orig_val = Json::FastWriter().write(root[i]["original_value"]);
                         setreply.value = &raw_val;
                         setreply.original_value = &raw_orig_val;
                         break;
@@ -921,6 +921,7 @@ bool parse_response(std::string msg, std::string &request) {
                 AP_NetworkPlayer recv_player = getPlayer(0, root[i]["receiving"].asInt());
                 AP_ItemSendMessage* msg = new AP_ItemSendMessage;
                 msg->type = AP_MessageType::ItemSend;
+                msg->itemFlags = root[i]["item"].get("flags", 0).asInt();
                 msg->item = getItemName(recv_player.game, root[i]["item"]["item"].asInt64());
                 msg->recvPlayer = recv_player.alias;
                 msg->text = msg->item + std::string(" was sent to ") + msg->recvPlayer;
@@ -930,6 +931,7 @@ bool parse_response(std::string msg, std::string &request) {
                 AP_NetworkPlayer recv_player = getPlayer(0, root[i]["receiving"].asInt());
                 AP_HintMessage* msg = new AP_HintMessage;
                 msg->type = AP_MessageType::Hint;
+                msg->itemFlags = root[i]["item"].get("flags", 0).asInt();
                 msg->item = getItemName(recv_player.game,root[i]["item"]["item"].asInt64());
                 msg->sendPlayer = send_player.alias;
                 msg->recvPlayer = recv_player.alias;
@@ -948,7 +950,13 @@ bool parse_response(std::string msg, std::string &request) {
                 msg->text = "";
                 for (auto itr : root[i]["data"]) {
                     if (itr.get("type","").asString() == "player_id") {
-                        msg->text += getPlayer(0, itr["text"].asInt()).alias;
+                        const std::string name = getPlayer(0, itr["text"].asInt()).alias;
+                        msg->playerNameSpans.emplace_back(msg->text.size(), name.size());
+                        msg->text += name;
+                    } else if (itr.get("type", "").asString() == "player_name") {
+                        const std::string name = itr["text"].asString();
+                        msg->playerNameSpans.emplace_back(msg->text.size(), name.size());
+                        msg->text += name;
                     } else if (itr.get("text","") != "") {
                         msg->text += itr["text"].asString();
                     }
@@ -985,6 +993,7 @@ bool parse_response(std::string msg, std::string &request) {
                     AP_ItemRecvMessage* msg = new AP_ItemRecvMessage;
                     AP_NetworkPlayer sender = getPlayer(0, root[i]["items"][j]["player"].asInt());
                     msg->type = AP_MessageType::ItemRecv;
+                    msg->itemFlags = root[i]["items"][j].get("flags", 0).asInt();
                     msg->item = getItemName(ap_game, item_id);
                     msg->sendPlayer = sender.alias;
                     msg->text = std::string("Received ") + msg->item + std::string(" from ") + msg->sendPlayer;
@@ -1055,7 +1064,7 @@ bool parse_response(std::string msg, std::string &request) {
                 ADD_TARGETS(tags)
                 #undef ADD_TARGETS
 
-                bounce.data = writer.write(root[i]["data"]);
+                bounce.data = Json::FastWriter().write(root[i]["data"]);
                 bouncedfunc(bounce);
             }
             
@@ -1076,7 +1085,7 @@ void WriteFileJSON(Json::Value val, std::string path) {
     std::ofstream out;
     out.open(path);
     out.seekp(0);
-    out << writer.write(val).c_str();
+    out << Json::FastWriter().write(val).c_str();
     out.flush();
     out.close();
 }
