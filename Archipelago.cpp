@@ -24,6 +24,8 @@
 #include <vector>
 #include <algorithm>
 #include <filesystem>
+#include <charconv>
+#include <mutex>
 
 extern const int AP_OFFLINE_SLOT = 1404;
 constexpr int AP_OFFLINE_TEAM = 0;
@@ -58,7 +60,8 @@ int deathlink_amnesty = 0;
 int cur_deathlink_amnesty = 0;
 
 // Message System
-std::deque<AP_Message*> messageQueue;
+static std::mutex messageMutex;
+static std::deque<std::unique_ptr<AP_Message>> messageQueue;
 bool queueitemrecvmsg = true;
 
 // Data Maps
@@ -282,7 +285,10 @@ void AP_Shutdown() {
     cur_deathlink_amnesty = 0;
     gifting_autoReject = true;
     gifting_supported = false;
-    while (AP_IsMessagePending()) AP_ClearLatestMessage();
+    {
+        std::lock_guard<std::mutex> lock(messageMutex);
+        messageQueue.clear();
+    }
     queueitemrecvmsg = true;
     map_players.clear();
     map_location_id_name.clear();
@@ -503,19 +509,31 @@ void AP_DeathLinkClear() {
     deathlinkstat = false;
 }
 
+static void enqueueMessage(std::unique_ptr<AP_Message> message) {
+    std::lock_guard<std::mutex> lock(messageMutex);
+    messageQueue.push_back(std::move(message));
+}
+
 bool AP_IsMessagePending() {
+    std::lock_guard<std::mutex> lock(messageMutex);
     return !messageQueue.empty();
 }
 
 AP_Message* AP_GetLatestMessage() {
-    return messageQueue.front();
+    std::lock_guard<std::mutex> lock(messageMutex);
+    return messageQueue.empty() ? nullptr : messageQueue.front().get();
+}
+
+std::unique_ptr<AP_Message> AP_TakeNextMessage() {
+    std::lock_guard<std::mutex> lock(messageMutex);
+    if (messageQueue.empty()) return nullptr;
+    auto message = std::move(messageQueue.front());
+    messageQueue.pop_front();
+    return message;
 }
 
 void AP_ClearLatestMessage() {
-    if (AP_IsMessagePending()) {
-        delete messageQueue.front();
-        messageQueue.pop_front();
-    }
+    AP_TakeNextMessage();
 }
 
 void AP_Say(std::string text) {
@@ -731,6 +749,19 @@ void AP_Init_Generic() {
     std::filesystem::create_directory(datapkg_cache_dir);
 }
 
+// PrintJSON encodes player_id text as decimal strings. Accept numeric IDs too.
+static bool readPlayerSlot(const Json::Value &value, int &slot) {
+    if (value.isInt()) {
+        slot = value.asInt();
+        return slot >= 0;
+    }
+    if (!value.isString()) return false;
+    const auto text = value.asString();
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, slot);
+    return parsed.ec == std::errc{} && parsed.ptr == end && slot >= 0;
+}
+
 bool parse_response(std::string msg, std::string &request) {
     Json::Value root;
     Json::Reader().parse(msg, root);
@@ -934,31 +965,35 @@ bool parse_response(std::string msg, std::string &request) {
             const std::string printType = root[i].get("type","").asString();
             if (printType == "ItemSend" || printType == "ItemCheat") {
                 // Filter out itemrecv messages, which would otherwise be duplicated from the itemrecv callback
-                if (getPlayer(0, root[i]["receiving"].asInt()).alias == getPlayer(0, ap_player_id).alias) continue;
+                if (root[i]["receiving"].asInt() == ap_player_id) continue;
                 AP_NetworkPlayer recv_player = getPlayer(0, root[i]["receiving"].asInt());
-                AP_ItemSendMessage* msg = new AP_ItemSendMessage;
+                auto msg = std::make_unique<AP_ItemSendMessage>();
                 msg->type = AP_MessageType::ItemSend;
+                msg->sentByLocalPlayer = root[i]["item"]["player"].asInt() == ap_player_id;
                 msg->itemFlags = root[i]["item"].get("flags", 0).asInt();
                 msg->item = getItemName(recv_player.game, root[i]["item"]["item"].asInt64());
                 msg->recvPlayer = recv_player.alias;
                 msg->sendPlayer = getPlayer(0,root[i]["item"]["player"].asInt()).alias;
                 msg->text = msg->item + std::string(" was sent to ") + msg->recvPlayer;
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             } else if (printType == "Hint") {
                 AP_NetworkPlayer send_player = getPlayer(0, root[i]["item"]["player"].asInt());
                 AP_NetworkPlayer recv_player = getPlayer(0, root[i]["receiving"].asInt());
-                AP_HintMessage* msg = new AP_HintMessage;
+                auto msg = std::make_unique<AP_HintMessage>();
                 msg->type = AP_MessageType::Hint;
+                msg->receivedAt = std::chrono::steady_clock::now();
                 msg->itemFlags = root[i]["item"].get("flags", 0).asInt();
                 msg->item = getItemName(recv_player.game,root[i]["item"]["item"].asInt64());
                 msg->sendPlayer = send_player.alias;
                 msg->recvPlayer = recv_player.alias;
-                msg->location = getLocationName(send_player.game, root[i]["item"]["location"].asInt64());
+                msg->locationPlayer = root[i]["item"]["player"].asInt();
+                msg->locationId = root[i]["item"]["location"].asInt64();
+                msg->location = getLocationName(send_player.game, msg->locationId);
                 msg->checked = root[i]["found"].asBool();
                 msg->text = std::string("Item ") + msg->item + std::string(" from ") + msg->sendPlayer + std::string(" to ") + msg->recvPlayer + std::string(" at ") + msg->location + std::string((msg->checked ? " (Checked)" : " (Unchecked)"));
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             } else if (printType == "Countdown") {
-                AP_CountdownMessage* msg = new AP_CountdownMessage;
+                auto msg = std::make_unique<AP_CountdownMessage>();
                 msg->type = AP_MessageType::Countdown;
                 if (root[i]["countdown"].isInt()) {
                     msg->timer = root[i]["countdown"].asInt();
@@ -966,28 +1001,30 @@ bool parse_response(std::string msg, std::string &request) {
                     msg->timer = 0;
                 }
                 msg->text = root[i]["data"][0]["text"].asString();
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             } else if (printType == "Chat") {
                 AP_NetworkPlayer sender = getPlayer(0, root[i]["slot"].asInt());
-                AP_ChatMessage* msg = new AP_ChatMessage;
+                auto msg = std::make_unique<AP_ChatMessage>();
                 msg->type = AP_MessageType::Chat;
                 msg->player = sender.alias;
                 msg->message = root[i]["message"].asString();
                 msg->playerNameSpans.emplace_back(0, msg->player.size());
                 msg->text = msg->player + ": " + msg->message;
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             } else if (printType == "ServerChat") {
-                AP_ServerChatMessage* msg = new AP_ServerChatMessage;
+                auto msg = std::make_unique<AP_ServerChatMessage>();
                 msg->type = AP_MessageType::ServerChat;
                 msg->message = root[i]["message"].asString();
                 msg->text = "[Server]: " + msg->message;
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             } else {
-                AP_Message* msg = new AP_Message;
+                auto msg = std::make_unique<AP_Message>();
                 msg->text = "";
                 for (auto itr : root[i]["data"]) {
                     if (itr.get("type","").asString() == "player_id") {
-                        const std::string name = getPlayer(0, itr["text"].asInt()).alias;
+                        int slot;
+                        const std::string name = readPlayerSlot(itr["text"], slot) && map_players.count(slot)
+                            ? map_players.at(slot).alias : "?";
                         msg->playerNameSpans.emplace_back(msg->text.size(), name.size());
                         msg->text += name;
                     } else if (itr.get("type", "").asString() == "player_name") {
@@ -998,7 +1035,7 @@ bool parse_response(std::string msg, std::string &request) {
                         msg->text += itr["text"].asString();
                     }
                 }
-                messageQueue.push_back(msg);
+                enqueueMessage(std::move(msg));
             }
         } else if (cmd == "LocationInfo") {
             std::vector<AP_NetworkItem> locations;
@@ -1027,14 +1064,14 @@ bool parse_response(std::string msg, std::string &request) {
                 notify = (item_idx == 0 && last_item_idx <= j && multiworld) || item_idx != 0;
                 getitemfunc(item_id, notify);
                 if (queueitemrecvmsg && notify) {
-                    AP_ItemRecvMessage* msg = new AP_ItemRecvMessage;
+                    auto msg = std::make_unique<AP_ItemRecvMessage>();
                     AP_NetworkPlayer sender = getPlayer(0, root[i]["items"][j]["player"].asInt());
                     msg->type = AP_MessageType::ItemRecv;
                     msg->itemFlags = root[i]["items"][j].get("flags", 0).asInt();
                     msg->item = getItemName(ap_game, item_id);
                     msg->sendPlayer = sender.alias;
                     msg->text = std::string("Received ") + msg->item + std::string(" from ") + msg->sendPlayer;
-                    messageQueue.push_back(msg);
+                    enqueueMessage(std::move(msg));
                 }
             }
             last_item_idx = item_idx == 0 ? root[i]["items"].size() : last_item_idx + root[i]["items"].size();

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <chrono>
+#include <memory>
 #include <vector>
 #include <map>
 #include <cstdint>
@@ -109,6 +111,7 @@ struct AP_Message {
 };
 
 struct AP_ItemSendMessage : AP_Message {
+    bool sentByLocalPlayer = false;
     std::string item;
     std::string recvPlayer;
     std::string sendPlayer;
@@ -125,6 +128,9 @@ struct AP_HintMessage : AP_Message {
     std::string recvPlayer;
     std::string location;
     bool checked;
+    int locationPlayer = 0;
+    int64_t locationId = 0;
+    std::chrono::steady_clock::time_point receivedAt;
 };
 
 struct AP_CountdownMessage : AP_Message {
@@ -143,7 +149,10 @@ struct AP_ServerChatMessage : AP_Message {
 /* Message Management Functions */
 
 bool AP_IsMessagePending();
+// Atomically remove the front message and transfer ownership to the caller.
+std::unique_ptr<AP_Message> AP_TakeNextMessage();
 void AP_ClearLatestMessage();
+// Legacy single-consumer API. Borrowed until the next removal or shutdown.
 AP_Message* AP_GetLatestMessage();
 
 void AP_Say(std::string);

@@ -16,3 +16,6 @@ g++ -std=c++17 -O2 -static -I . tests/json_concurrency.cpp \
 The standard runtime libraries precede the DLL to avoid importing APCpp's
 exported copies of standard-library implementation symbols into the test.
 Success reports 16,000 validated parse/serialize round trips.
+
+To check player IDs, alias changes, and ordered delivery across threads, run
+the same commands with `messages` in place of `json_concurrency`.
