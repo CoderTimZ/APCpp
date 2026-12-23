@@ -60,6 +60,9 @@ void AP_SetLocationCheckedCallback(std::function<void(int64_t)> f_locrecv);
 
 /* Optional Callback Functions */
 
+// By default, logs are written to stdout. Set this callback to instead set a different function to receive the log string.
+void AP_SetLoggingCallback(std::function<void(std::string)> f_log);
+
 //Parameter Function will be called when Death Link is received. Alternative to Pending/Clear usage
 void AP_SetDeathLinkRecvCallback(std::function<void()> f_deathrecv);
 //Overload with the deathlink source and cause
@@ -88,15 +91,17 @@ void AP_StoryComplete();
 
 bool AP_DeathLinkPending();
 void AP_DeathLinkClear();
-void AP_DeathLinkSend();
+void AP_DeathLinkSend(const std::string &cause = "");
 
 /* Message Management Types */
 
 enum struct AP_MessageType {
-    Plaintext, ItemSend, ItemRecv, Hint, Countdown
+    Plaintext, ItemSend, ItemRecv, Hint, Countdown, Chat, ServerChat
 };
 
 struct AP_Message {
+    virtual ~AP_Message() = default;
+
     AP_MessageType type = AP_MessageType::Plaintext;
     std::string text;
     int itemFlags = 0; // NetworkItem flags for item notifications and hints.
@@ -106,6 +111,7 @@ struct AP_Message {
 struct AP_ItemSendMessage : AP_Message {
     std::string item;
     std::string recvPlayer;
+    std::string sendPlayer;
 };
 
 struct AP_ItemRecvMessage : AP_Message {
@@ -123,6 +129,15 @@ struct AP_HintMessage : AP_Message {
 
 struct AP_CountdownMessage : AP_Message {
     int timer;
+};
+
+struct AP_ChatMessage : AP_Message {
+    std::string player;
+    std::string message;
+};
+
+struct AP_ServerChatMessage : AP_Message {
+    std::string message;
 };
 
 /* Message Management Functions */
@@ -163,6 +178,7 @@ int AP_GetRoomInfo(AP_RoomInfo*);
 AP_ConnectionStatus AP_GetConnectionStatus();
 std::uint64_t AP_GetUUID();
 int AP_GetPlayerID();
+void AP_UpdateTags(std::vector<std::string> const& tags);
 
 /* Serverside Data Types */
 
@@ -203,7 +219,7 @@ struct AP_SetReply {
 
 struct AP_Bounce {
     std::vector<std::string>* games = nullptr; // Can be nullptr or empty, but must be set to either
-    std::vector<std::string>* slots = nullptr; // Can be nullptr or empty, but must be set to either
+    std::vector<int64_t>* slots = nullptr; // Can be nullptr or empty, but must be set to either
     std::vector<std::string>* tags  = nullptr; // Can be nullptr or empty, but must be set to either
     std::string data; // Valid JSON Data. Can also be primitive (Numbers or literals)
 };

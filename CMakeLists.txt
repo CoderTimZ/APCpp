@@ -8,6 +8,10 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(APCpp SHARED Archipelago.cpp Archipelago_DataStorageSim.cpp Archipelago_Gifting.cpp)
+
+# Allows users to use APCpp as a dependency
+target_include_directories(APCpp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 set_target_properties(APCpp PROPERTIES PUBLIC_HEADER Archipelago.h)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -70,6 +74,7 @@ target_link_libraries(APCpp ixwebsocket)
 
 if (MINGW)
     target_link_libraries(APCpp -static -static-libstdc++ -static-libgcc)
+    target_link_options(APCpp PRIVATE "-Wl,-u,__mingw_fe_dfl_env") # HACK: Workaround bug in MSYS leaving undefined symbol
 endif(MINGW)
 
 # Attempt finding system version of JsonCpp

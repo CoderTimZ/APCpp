@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <iostream>
 #include <queue>
 #include <random>
 #include <fstream>
@@ -20,6 +22,8 @@
 #include <functional>
 #include <utility>
 #include <vector>
+#include <algorithm>
+#include <filesystem>
 
 extern const int AP_OFFLINE_SLOT = 1404;
 constexpr int AP_OFFLINE_TEAM = 0;
@@ -27,6 +31,7 @@ constexpr char const* AP_OFFLINE_NAME = "You";
 constexpr AP_NetworkVersion AP_DEFAULT_NETWORK_VERSION = {0,5,1}; // Default for compatibility reasons
 
 //Setup Stuff
+std::function<void(std::string)> logfunc = [](std::string log){ std::cout << log << "\n"; };
 bool init = false;
 bool auth = false;
 bool refused = false;
@@ -40,6 +45,7 @@ size_t ap_player_name_hash;
 std::string ap_ip;
 std::string ap_game;
 std::string ap_passwd;
+std::vector<std::string> ap_connect_tags;
 std::uint64_t ap_uuid = 0;
 std::mt19937_64 rando;
 AP_NetworkVersion client_version = AP_DEFAULT_NETWORK_VERSION; 
@@ -75,7 +81,7 @@ std::function<void(AP_Bounce)> bouncedfunc = nullptr;
 // Serverdata Management
 std::map<std::string,AP_DataType> map_serverdata_typemanage;
 AP_GetServerDataRequest resync_serverdata_request;
-uint64_t last_item_idx = 0;
+uint32_t last_item_idx = 0;
 
 void resolveDataStorageOp(Json::Value op);
 
@@ -99,11 +105,9 @@ std::queue<std::pair<Json::Value,AP_RequestStatus*>> queue_server_data;
 std::map<std::string, std::function<void(int)>> map_slotdata_callback_int;
 std::map<std::string, std::function<void(std::string)>> map_slotdata_callback_raw;
 std::map<std::string, std::function<void(std::map<int,int>)>> map_slotdata_callback_mapintint;
-std::vector<std::string> slotdata_strings;
 
 // Datapackage Stuff
-std::string const datapkg_cache_path = "APCpp_datapkg.cache";
-Json::Value datapkg_cache;
+std::filesystem::path datapkg_cache_dir = std::filesystem::current_path() / ".datapkg-cache";
 std::set<std::string> datapkg_outdated_games;
 
 ix::WebSocket webSocket;
@@ -119,9 +123,10 @@ void APSend(std::string req);
 void WriteFileJSON(Json::Value val, std::string path);
 std::string getItemName(std::string game, int64_t id);
 std::string getLocationName(std::string game, int64_t id);
-void parseDataPkg(Json::Value new_datapkg);
-void parseDataPkg();
 AP_NetworkPlayer getPlayer(int team, int slot);
+bool loadDataPkg(const std::string& game, const std::string& hash);
+void cacheDataPkgs(Json::Value& serverPkgs);
+Json::Value getDataPkgRequest(void);
 // PRIV Func Declarations End
 
 void AP_Init(const char* ip, const char* game, const char* player_name, const char* passwd) {
@@ -131,17 +136,19 @@ void AP_Init(const char* ip, const char* game, const char* player_name, const ch
     rando = std::mt19937_64(milliseconds_since_epoch);
 
     if (!strcmp(ip,"")) {
-        ip = "archipelago.gg:38281";
-        printf("AP: Using default Server Adress: '%s'\n", ip);
+        ap_ip = "archipelago.gg:38281";
     } else {
-        printf("AP: Using Server Adress: '%s'\n", ip);
+        ap_ip = ip;
+        if (ap_ip.find_last_of(':') == std::string::npos) {
+            ap_ip += ":38281";
+        }
     }
-    ap_ip = ip;
     ap_game = game;
     ap_player_name = player_name;
     ap_passwd = passwd;
 
-    printf("AP: Initializing...\n");
+    logfunc("AP: Using server address: '" + ap_ip + "'");
+    logfunc("AP: Initializing...");
 
     //Connect to server
     ix::initNetSystem();
@@ -157,7 +164,7 @@ void AP_Init(const char* ip, const char* game, const char* player_name, const ch
             }
             else if (msg->type == ix::WebSocketMessageType::Open)
             {
-                printf("AP: Connected to Archipelago\n");
+                logfunc("AP: Connected to Archipelago");
             }
             else if (msg->type == ix::WebSocketMessageType::Error || msg->type == ix::WebSocketMessageType::Close)
             {
@@ -166,9 +173,9 @@ void AP_Init(const char* ip, const char* game, const char* player_name, const ch
                     itr.second->status = AP_RequestStatus::Error;
                     map_server_data.erase(itr.first);
                 }
-                printf("AP: Error connecting to Archipelago. Retries: %d\n", msg->errorInfo.retries-1);
+                logfunc("AP: Error connecting to Archipelago. Retries: " + std::to_string(msg->errorInfo.retries-1));
                 if (msg->errorInfo.retries-1 >= 2 && isSSL && !ssl_success) {
-                    printf("AP: SSL connection failed. Attempting unencrypted...\n");
+                    logfunc("AP: SSL connection failed. Attempting unencrypted...");
                     webSocket.setUrl("ws://" + ap_ip);
                     isSSL = false;
                 }
@@ -265,6 +272,7 @@ void AP_Shutdown() {
     ap_ip.clear();
     ap_game.clear();
     ap_passwd.clear();
+    ap_connect_tags.clear();
     ap_uuid = 0;
     client_version = AP_DEFAULT_NETWORK_VERSION;
     deathlinkstat = false;
@@ -293,8 +301,6 @@ void AP_Shutdown() {
     map_slotdata_callback_int.clear();
     map_slotdata_callback_raw.clear();
     map_slotdata_callback_mapintint.clear();
-    slotdata_strings.clear();
-    datapkg_cache = Json::objectValue;
     sp_ap_root = Json::objectValue;
 }
 
@@ -313,7 +319,7 @@ void AP_SendItem(int64_t idx) {
 }
 void AP_SendItem(std::set<int64_t> const& locations) {
     for (int64_t idx : locations) {
-        printf("AP: Checked '%s'.\n", getLocationName(ap_game, idx).c_str());
+        logfunc("AP: Checked '" + getLocationName(ap_game, idx) + "'.");
     }
     if (multiworld) {
         Json::Value req_t;
@@ -389,6 +395,21 @@ void AP_SendLocationScouts(std::set<int64_t> const& locations, int create_as_hin
     }
 }
 
+void AP_UpdateTags(std::vector<std::string> const& tags)
+{
+    lib_room_info.tags = tags;
+    ap_connect_tags = tags; // for initial Connect
+    if (!auth) return;
+    if (!multiworld) return;
+    Json::Value req_t;
+    req_t[0]["cmd"] = "ConnectUpdate";
+    req_t[0]["tags"] = Json::arrayValue;
+    for (std::string tag : tags) {
+        req_t[0]["tags"].append(tag);
+    }
+    APSend(Json::FastWriter().write(req_t));
+}
+
 void AP_StoryComplete() {
     if (!multiworld) return;
     Json::Value req_t;
@@ -397,7 +418,7 @@ void AP_StoryComplete() {
     APSend(Json::FastWriter().write(req_t));
 }
 
-void AP_DeathLinkSend() {
+void AP_DeathLinkSend(const std::string &cause) {
     if (!enable_deathlink || !multiworld) return;
     if (cur_deathlink_amnesty > 0) {
         cur_deathlink_amnesty--;
@@ -409,6 +430,16 @@ void AP_DeathLinkSend() {
     Json::Value v;
     v["time"] = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(timestamp.time_since_epoch()).count();
     v["source"] = ap_player_name; // Name and Shame >:D
+    if (!cause.empty())
+    {
+        std::string cause_pname = cause;
+        constexpr std::string_view pname_you{"%YOU%"};
+        size_t pname_marker = cause_pname.find(pname_you);
+
+        if (pname_marker != std::string::npos)
+            cause_pname.replace(pname_marker, pname_you.size(), ap_player_name);
+        v["cause"] = cause_pname;
+    }
     b.data = Json::FastWriter().write(v);
     b.games = nullptr;
     b.slots = nullptr;
@@ -419,6 +450,10 @@ void AP_DeathLinkSend() {
 
 void AP_EnableQueueItemRecvMsgs(bool b) {
     queueitemrecvmsg = b;
+}
+
+void AP_SetLoggingCallback(std::function<void(std::string)> f_log) {
+    logfunc = f_log;
 }
 
 void AP_SetItemClearCallback(std::function<void()> f_itemclr) {
@@ -446,17 +481,14 @@ void AP_SetDeathLinkRecvCallback(std::function<void(std::string, std::string)> f
 
 void AP_RegisterSlotDataIntCallback(std::string key, std::function<void(int)> f_slotdata) {
     map_slotdata_callback_int[key] = f_slotdata;
-    slotdata_strings.push_back(key);
 }
 
 void AP_RegisterSlotDataRawCallback(std::string key, std::function<void(std::string)> f_slotdata) {
     map_slotdata_callback_raw[key] = f_slotdata;
-    slotdata_strings.push_back(key);
 }
 
 void AP_RegisterSlotDataMapIntIntCallback(std::string key, std::function<void(std::map<int,int>)> f_slotdata) {
     map_slotdata_callback_mapintint[key] = f_slotdata;
-    slotdata_strings.push_back(key);
 }
 
 void AP_SetDeathLinkSupported(bool supdeathlink) {
@@ -696,9 +728,7 @@ void AP_RegisterBouncedCallback(std::function<void(AP_Bounce)> f_bounced) {
 
 void AP_Init_Generic() {
     ap_player_name_hash = std::hash<std::string>{}(ap_player_name);
-    std::ifstream datapkg_cache_file(datapkg_cache_path);
-    Json::Reader().parse(datapkg_cache_file,datapkg_cache);;
-    datapkg_cache_file.close();
+    std::filesystem::create_directory(datapkg_cache_dir);
 }
 
 bool parse_response(std::string msg, std::string &request) {
@@ -740,6 +770,9 @@ bool parse_response(std::string msg, std::string &request) {
                 req_t[0]["password"] = ap_passwd;
                 req_t[0]["uuid"] = ap_uuid;
                 req_t[0]["tags"] = Json::arrayValue;
+                for (std::string tag : ap_connect_tags) {
+                    req_t[0]["tags"].append(tag);
+                }
                 req_t[0]["version"]["major"] = client_version.major;
                 req_t[0]["version"]["minor"] = client_version.minor;
                 req_t[0]["version"]["build"] = client_version.build;
@@ -750,7 +783,7 @@ bool parse_response(std::string msg, std::string &request) {
             }
         } else if (cmd == "Connected") {
             // Avoid inconsistency if we disconnected before
-            printf("AP: Authenticated\n");
+            logfunc("AP: Authenticated");
             ap_player_id = root[i]["slot"].asInt(); // MUST be called before resetitemvalues, otherwise PrivateServerDataPrefix, GetPlayerID return broken values!
             ap_player_team = root[i]["team"].asInt();
             resetItemValues();
@@ -788,17 +821,21 @@ bool parse_response(std::string msg, std::string &request) {
             else if (root[i]["slot_data"]["DeathLink_Amnesty"] != Json::nullValue)
                 deathlink_amnesty = root[i]["slot_data"].get("DeathLink_Amnesty", 0).asInt();
             cur_deathlink_amnesty = deathlink_amnesty;
-            for (std::string key : slotdata_strings) {
+            for (auto slot_itr = root[i]["slot_data"].begin(); slot_itr != root[i]["slot_data"].end(); ++slot_itr) {
+                std::string key = slot_itr.key().asString();
                 if (map_slotdata_callback_int.count(key)) {
-                    map_slotdata_callback_int.at(key)(root[i]["slot_data"][key].asInt());
+                    map_slotdata_callback_int[key](slot_itr->asInt());
                 } else if (map_slotdata_callback_raw.count(key)) {
-                    map_slotdata_callback_raw.at(key)(Json::FastWriter().write(root[i]["slot_data"][key]));
+                    map_slotdata_callback_raw[key](Json::FastWriter().write(*slot_itr));
                 } else if (map_slotdata_callback_mapintint.count(key)) {
                     std::map<int,int> out;
-                    for (auto itr : root[i]["slot_data"][key].getMemberNames()) {
-                        out[std::stoi(itr)] = root[i]["slot_data"][key][itr.c_str()].asInt();
+                    for (auto map_idx_itr : slot_itr->getMemberNames()) {
+                        out[std::stoi(map_idx_itr)] = (*slot_itr)[map_idx_itr].asInt();
                     }
-                    map_slotdata_callback_mapintint.at(key)(out);
+                    map_slotdata_callback_mapintint[key](out);
+                } else {
+                    if (key != "death_link" && key != "death_link_amnesty" && key != "DeathLink" && key != "DeathLink_Amnesty")
+                        logfunc("AP: Warning: Unmapped slot data with key '" + key + "'!");
                 }
             }
 
@@ -814,42 +851,21 @@ bool parse_response(std::string msg, std::string &request) {
                 setdeathlink["tags"][0] = "DeathLink";
                 req_t.append(setdeathlink);
             }
-            // Get datapackage for outdated games
-            const Json::Value dpkg_cache_games = datapkg_cache.get("games", Json::objectValue);
-            for (std::pair<std::string,std::string> game_pkg : lib_room_info.datapackage_checksums) {
-                if (dpkg_cache_games.get(game_pkg.first, Json::objectValue).get("checksum", "_None") != game_pkg.second) {
-                    printf("AP: Cache outdated for game: %s\n", game_pkg.first.c_str());
+
+            for (auto &game_pkg : lib_room_info.datapackage_checksums) {
+                if (!loadDataPkg(game_pkg.first, game_pkg.second)) {
                     datapkg_outdated_games.insert(game_pkg.first);
                 }
             }
-            if (!datapkg_outdated_games.empty()) {
-                Json::Value resync_datapkg;
-                resync_datapkg["cmd"] = "GetDataPackage";
-                resync_datapkg["games"] = Json::arrayValue;
-                resync_datapkg["games"].append(*datapkg_outdated_games.begin());
-                req_t.append(resync_datapkg);
-            } else {
-                parseDataPkg();
-                Json::Value sync;
-                sync["cmd"] = "Sync";
-                req_t.append(sync);
 
-                auth = true;
-                ssl_success = auth && isSSL;
-                refused = false;
-            }
+            // getDataPkgRequest returns either a Sync or GetDataPackage packet
+            req_t.append(getDataPkgRequest());
             request = Json::FastWriter().write(req_t);
             return true;
         } else if (cmd == "DataPackage") {
-            parseDataPkg(root[i]["data"]);
-            Json::Value req_t;
-            if (!datapkg_outdated_games.empty()) {
-                req_t[0]["cmd"] = "GetDataPackage";
-                req_t[0]["games"] = Json::arrayValue;
-                req_t[0]["games"].append(*datapkg_outdated_games.begin());
-            } else {
-                req_t[0]["cmd"] = "Sync";
-            }
+            cacheDataPkgs(root[i]["data"]);
+            Json::Value req_t = Json::arrayValue;
+            req_t.append(getDataPkgRequest());
             request = Json::FastWriter().write(req_t);
             return true;
         } else if (cmd == "Retrieved") {
@@ -917,13 +933,15 @@ bool parse_response(std::string msg, std::string &request) {
         } else if (cmd == "PrintJSON") {
             const std::string printType = root[i].get("type","").asString();
             if (printType == "ItemSend" || printType == "ItemCheat") {
-                if (getPlayer(0, root[i]["receiving"].asInt()).alias == getPlayer(0, ap_player_id).alias || getPlayer(0,root[i]["item"]["player"].asInt()).alias != getPlayer(0,ap_player_id).alias) continue;
+                // Filter out itemrecv messages, which would otherwise be duplicated from the itemrecv callback
+                if (getPlayer(0, root[i]["receiving"].asInt()).alias == getPlayer(0, ap_player_id).alias) continue;
                 AP_NetworkPlayer recv_player = getPlayer(0, root[i]["receiving"].asInt());
                 AP_ItemSendMessage* msg = new AP_ItemSendMessage;
                 msg->type = AP_MessageType::ItemSend;
                 msg->itemFlags = root[i]["item"].get("flags", 0).asInt();
                 msg->item = getItemName(recv_player.game, root[i]["item"]["item"].asInt64());
                 msg->recvPlayer = recv_player.alias;
+                msg->sendPlayer = getPlayer(0,root[i]["item"]["player"].asInt()).alias;
                 msg->text = msg->item + std::string(" was sent to ") + msg->recvPlayer;
                 messageQueue.push_back(msg);
             } else if (printType == "Hint") {
@@ -942,8 +960,27 @@ bool parse_response(std::string msg, std::string &request) {
             } else if (printType == "Countdown") {
                 AP_CountdownMessage* msg = new AP_CountdownMessage;
                 msg->type = AP_MessageType::Countdown;
-                msg->timer = root[i]["countdown"].asInt();
+                if (root[i]["countdown"].isInt()) {
+                    msg->timer = root[i]["countdown"].asInt();
+                } else {
+                    msg->timer = 0;
+                }
                 msg->text = root[i]["data"][0]["text"].asString();
+                messageQueue.push_back(msg);
+            } else if (printType == "Chat") {
+                AP_NetworkPlayer sender = getPlayer(0, root[i]["slot"].asInt());
+                AP_ChatMessage* msg = new AP_ChatMessage;
+                msg->type = AP_MessageType::Chat;
+                msg->player = sender.alias;
+                msg->message = root[i]["message"].asString();
+                msg->playerNameSpans.emplace_back(0, msg->player.size());
+                msg->text = msg->player + ": " + msg->message;
+                messageQueue.push_back(msg);
+            } else if (printType == "ServerChat") {
+                AP_ServerChatMessage* msg = new AP_ServerChatMessage;
+                msg->type = AP_MessageType::ServerChat;
+                msg->message = root[i]["message"].asString();
+                msg->text = "[Server]: " + msg->message;
                 messageQueue.push_back(msg);
             } else {
                 AP_Message* msg = new AP_Message;
@@ -980,7 +1017,7 @@ bool parse_response(std::string msg, std::string &request) {
             if (locinfofunc) {
                 locinfofunc(locations);
             } else {
-                printf("AP: Received LocationInfo but no handler registered!\n");
+                logfunc("AP: Received LocationInfo but no handler registered!");
             }
         } else if (cmd == "ReceivedItems") {
             int item_idx = root[i]["index"].asInt();
@@ -1026,7 +1063,7 @@ bool parse_response(std::string msg, std::string &request) {
         } else if (cmd == "ConnectionRefused") {
             auth = false;
             refused = true;
-            printf("AP: Archipelago Server has refused connection. Check Password / Name / IP and restart the Game.\n");
+            logfunc("AP: Archipelago Server has refused connection. Check Password / Name / IP and restart the Game.");
             fflush(stdout);
         } else if (cmd == "Bounced") {
             if (!enable_deathlink && !bouncedfunc) continue;
@@ -1049,19 +1086,19 @@ bool parse_response(std::string msg, std::string &request) {
             } else {
                 AP_Bounce bounce;
                 std::vector<std::string> games;
-                std::vector<std::string> slots;
+                std::vector<int64_t> slots;
                 std::vector<std::string> tags;
                 // Add targets to bounce package
-                #define ADD_TARGETS( targets ) \
+                #define ADD_TARGETS( targets, accessor ) \
                         if (root[i].isMember(#targets)) { \
                             for (unsigned int j = 0; j < root[i][#targets].size(); j++) { \
-                                targets.push_back(root[i][#targets][j].asString()); \
+                                targets.push_back(root[i][#targets][j].accessor()); \
                             } \
                             bounce.targets = &targets; \
                         }
-                ADD_TARGETS(games)
-                ADD_TARGETS(slots)
-                ADD_TARGETS(tags)
+                ADD_TARGETS(games, asString)
+                ADD_TARGETS(slots, asInt64)
+                ADD_TARGETS(tags, asString)
                 #undef ADD_TARGETS
 
                 bounce.data = Json::FastWriter().write(root[i]["data"]);
@@ -1075,7 +1112,7 @@ bool parse_response(std::string msg, std::string &request) {
 
 void APSend(std::string req) {
     if (webSocket.getReadyState() != ix::ReadyState::Open) {
-        printf("AP: Not Connected. Send will fail.\n");
+        logfunc("AP: Not Connected. Send will fail.");
         return;
     }
     webSocket.send(req);
@@ -1090,33 +1127,79 @@ void WriteFileJSON(Json::Value val, std::string path) {
     out.close();
 }
 
-void parseDataPkg(Json::Value new_datapkg) {
-    for (std::string game : new_datapkg["games"].getMemberNames()) {
-        Json::Value game_data = new_datapkg["games"][game];
-        datapkg_cache["games"][game] = game_data;
-        datapkg_outdated_games.erase(game);
-        printf("AP: Game Cache updated for %s\n", game.c_str());
-    }
-    WriteFileJSON(datapkg_cache, datapkg_cache_path);
+std::filesystem::path getDataPkgCachePath(const std::string& game, const std::string& hash)
+{
+    std::string alphanum_game, alphanum_hash;
 
-    if (datapkg_outdated_games.empty()){
-        parseDataPkg(); // Only after all datapackages are up to date
+    auto alphanum_func = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+    std::copy_if(game.begin(), game.end(), std::back_inserter(alphanum_game), alphanum_func);
+    std::copy_if(hash.begin(), hash.end(), std::back_inserter(alphanum_hash), alphanum_func);
+
+    return datapkg_cache_dir / (alphanum_game + "-" + alphanum_hash + ".json");
+}
+
+void parseDataPkg(const std::string& game, Json::Value& package)
+{
+    for (std::string item_name : package["item_name_to_id"].getMemberNames()) {
+        map_item_id_name[{game, package["item_name_to_id"][item_name].asInt64()}] = item_name;
+    }
+    for (std::string location : package["location_name_to_id"].getMemberNames()) {
+        map_location_id_name[{game, package["location_name_to_id"][location].asInt64()}] = location;
+    }
+}
+
+bool loadDataPkg(const std::string& game, const std::string& hash) {
+    std::filesystem::path cache_path = getDataPkgCachePath(game, hash);
+    std::ifstream cache_file(cache_path);
+    if (!cache_file.is_open()) return false;
+    try {
+        Json::Value datapkg;
+        Json::Reader().parse(cache_file, datapkg);
+        parseDataPkg(game, datapkg);
+    }
+    catch (...) {
+        return false; // Redownload corrupt/malformed Json files
+    }
+    return true;
+}
+
+void cacheDataPkgs(Json::Value& serverPkgs) {
+    for (std::string& game : serverPkgs["games"].getMemberNames()) {
+        std::string hash = serverPkgs["games"][game]["checksum"].asString();
+        std::filesystem::path cache_path = getDataPkgCachePath(game, hash);
+
+        parseDataPkg(game, serverPkgs["games"][game]);
+        WriteFileJSON(serverPkgs["games"][game], cache_path.string());
+
+        datapkg_outdated_games.erase(game);
+        logfunc("AP: Game Cache updated for " + game);
+    }
+}
+
+Json::Value getDataPkgRequest(void) {
+    Json::Value server_req;
+
+    if (datapkg_outdated_games.empty()) {
+        server_req["cmd"] = "Sync";
+
         auth = true;
         ssl_success = auth && isSSL;
         refused = false;
     }
-}
+    else {
+        // Fetch multiple games from the server at once to take advantage of compression.
+        // Fetch up to 3 games at a time. Except if exactly 4 are left; then do 2 and 2 instead.
+        int num_to_fetch = (datapkg_outdated_games.size() == 4 ? 2 : (std::min)(3, (int)datapkg_outdated_games.size()));
 
-void parseDataPkg() {
-    for (std::string game : datapkg_cache["games"].getMemberNames()) {
-        Json::Value game_data = datapkg_cache["games"][game];
-        for (std::string item_name : game_data["item_name_to_id"].getMemberNames()) {
-            map_item_id_name[{game,game_data["item_name_to_id"][item_name].asInt64()}] = item_name;
-        }
-        for (std::string location : game_data["location_name_to_id"].getMemberNames()) {
-            map_location_id_name[{game,game_data["location_name_to_id"][location].asInt64()}] = location;
+        server_req["cmd"] = "GetDataPackage";
+        server_req["games"] = Json::arrayValue;
+        for (const std::string& game : datapkg_outdated_games) {
+            server_req["games"].append(game);
+            if (!(--num_to_fetch > 0))
+                break;
         }
     }
+    return server_req;
 }
 
 std::string getItemName(std::string game, int64_t id) {
